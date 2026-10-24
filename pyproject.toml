@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "siri-readback"
+version = "0.1.0"
+description = "Human-reviewed macOS Siri readback prototype; automatic operation unverified"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [{name = "jledea"}]
+dependencies = [
+  "pyobjc-framework-ApplicationServices>=9.0; sys_platform == 'darwin'",
+  "pyobjc-framework-Vision>=9.0; sys_platform == 'darwin'",
+  "pyobjc-framework-Cocoa>=9.0; sys_platform == 'darwin'",
+  "click>=8.0",
+  "mcp>=1.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "pytest-mock>=3.0"]
+
+[project.scripts]
+siri-readback = "siri_cli.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
