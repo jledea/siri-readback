@@ -109,6 +109,7 @@ def test_extract_falls_back_to_ocr_when_ax_empty(monkeypatch):
 def test_extract_uses_ax_when_text_present(monkeypatch):
     backend = typetosiri.TypeToSiriBackend()
     monkeypatch.setattr(typetosiri.TypeToSiriBackend, "_find_siri_pid", lambda self: 999)
+    monkeypatch.setattr(typetosiri.ax, "app_for_pid", lambda pid: object())
     monkeypatch.setattr(
         typetosiri.ax, "extract_texts", lambda app_ref: ["AX answer"]
     )

@@ -12,13 +12,13 @@ Fresh-turn identity, history exclusion, crop containment, deadlines and uncertai
 
 ## Development
 
-Use your own disposable Python environment on macOS with the dependencies in `pyproject.toml`. Node.js is needed for the generic service-adapter tests. To run only the offline suite from this directory:
+Use your own disposable Python environment on Linux or macOS with the dependencies in `pyproject.toml` (including the `dev` extra). Node.js is needed for the generic service-adapter tests. With that environment active, run only the offline suite from this directory:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:tests:. python3 -m pytest -p no:cacheprovider tests -q
 ```
 
-These tests use fixtures and fake senders; they do not constitute live acceptance. Live diagnostics are opt-in and must only be used with the owner's explicit approval. No live configuration or running relay is supplied. This README is not an installation guide.
+These tests use fixtures and fake senders; they do not constitute live acceptance. Run scheduled checks serially and separately from live runs: the relay tests acquire the same local transaction lock. Live diagnostics are opt-in and must only be used with the owner's explicit approval. No live configuration or running relay is supplied. This README is not an installation guide.
 
 ## Attribution and license
 

@@ -23,7 +23,8 @@ def harness(snapshots,*,clock=None,windows=None):
     foundation=SimpleNamespace(NSURL=SimpleNamespace(fileURLWithPath_=lambda value:value))
     def encode(pid,window,rect,target):
         images.append((pid,window,rect));target.write_bytes(b'fake PNG boundary')
-    stack.enter_context(patch.dict(sys.modules,Quartz=quartz,Foundation=foundation))
+    stack.enter_context(patch.dict(sys.modules,Quartz=quartz,Foundation=foundation,
+        CoreFoundation=SimpleNamespace(CFEqual=lambda a,b:a is b)))
     stack.enter_context(patch.object(current,'snapshot_target',side_effect=lambda *args:next(snapshots)))
     stack.enter_context(patch.object(current,'capture_window_region',side_effect=encode))
     if clock:stack.enter_context(patch.object(current.time,'monotonic',side_effect=lambda:clock[0]))

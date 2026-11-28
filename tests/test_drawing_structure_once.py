@@ -2,6 +2,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,6 +16,13 @@ from siri_cli.relay import Ticket, Incoming, RelayFailure
 def ticket(tmp_path):
     return Ticket('test-run', Incoming('m', 'local', QUERY), tmp_path,
                   time.monotonic()+120, threading.Event())
+
+
+@pytest.fixture
+def fake_ax(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'CoreFoundation', SimpleNamespace(CFEqual=lambda a,b:a is b))
+    with patch('siri_cli.capture.deadline.bounded_ax_reads', return_value=nullcontext()):
+        yield
 
 
 def test_no_approval_no_output_or_query(tmp_path):
@@ -56,7 +64,7 @@ def test_uncertain_submission_is_attempted_once(tmp_path):
     assert calls==[1]
 
 
-def test_orphan_loading_response_is_not_inspected_before_exact_prompt(tmp_path):
+def test_orphan_loading_response_is_not_inspected_before_exact_prompt(tmp_path, fake_ax):
     outer=tuple(object() for _ in range(5));prompt=object();response=object()
     turns=iter([Turn(outer+(None,object()),'',[],1),
                 Turn(outer+(prompt,response),'',[QUERY],1,ready=True),
@@ -80,7 +88,7 @@ def test_orphan_loading_response_is_not_inspected_before_exact_prompt(tmp_path):
     assert any(e['phase']=='current_response_structure' for e in events)
 
 
-def test_identity_difference_saved_before_abort_without_replacement_text_read(tmp_path):
+def test_identity_difference_saved_before_abort_without_replacement_text_read(tmp_path, fake_ax):
     outer=tuple(object() for _ in range(5));prompt=object();a=object();b=object()
     turns=iter([Turn(outer+(prompt,a),'',[QUERY],1),Turn(outer+(prompt,b),'',[QUERY],1)])
     class Port:
