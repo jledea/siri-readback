@@ -105,37 +105,77 @@ def test_recovery_after_crash(tmp_path):
             led.advance(rid, state, side_effects=side)
     led.create(GatewayRequest('jose', 'q', request_id='done'))
     led.advance('done', 'answered')
-    lock = str(tmp_path / 'turn.lock')
-    # Free turn lock: no live turn anywhere, so the submitted side-effecting row is orphaned at any age.
-    assert Ledger(tmp_path / 'l.db').recover(turn_lock=lock) == [('a', 'uncertain')]
-    assert sorted(Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=lock)) == [('b', 'failed'), ('c', 'failed'), ('d', 'failed')]
-    assert led.get('done')['state'] == 'answered' and Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=lock) == []
+    # No request holds the recovery lock, so every open row is orphaned, at any age.
+    assert sorted(Ledger(tmp_path / 'l.db').recover()) == [('a', 'uncertain'), ('b', 'failed'), ('c', 'failed'), ('d', 'failed')]
+    assert led.get('done')['state'] == 'answered' and Ledger(tmp_path / 'l.db').recover() == []
 
 
-def test_recovery_leaves_slow_live_turn_alone(tmp_path):
-    import fcntl
-    led, lock = Ledger(tmp_path / 'l.db'), tmp_path / 'turn.lock'
-    led.create(GatewayRequest('jose', 'q', request_id='slow'))
-    led.advance('slow', 'routed', side_effects=1)
-    led.advance('slow', 'submitted')
-    with open(lock, 'a+') as live:
-        fcntl.flock(live, fcntl.LOCK_EX)
-        # However old the row, a held turn lock means a live worker still owns it.
-        assert Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=str(lock)) == []
-        assert led.get('slow')['state'] == 'submitted'
-    assert Ledger(tmp_path / 'l.db').recover(turn_lock=str(lock)) == [('slow', 'uncertain')]
+def test_recovery_skips_while_any_request_is_in_flight(tmp_path):
+    led = Ledger(tmp_path / 'l.db')
+    for rid, side, state in (('siri', 1, 'submitted'), ('fm', 0, 'submitted'), ('queued', 1, 'routed')):
+        led.create(GatewayRequest('jose', 'q', request_id=rid))
+        led.advance(rid, state, side_effects=side)
+    with led.in_flight():
+        # However slow, and whatever engine or state: a held lock means a live request owns the rows.
+        assert Ledger(tmp_path / 'l.db').recover() is None
+        assert {r['state'] for r in led.recent()} == {'submitted', 'routed'}
+    assert sorted(Ledger(tmp_path / 'l.db').recover()) == [('fm', 'failed'), ('queued', 'failed'), ('siri', 'uncertain')]
 
 
-def test_recover_during_live_broker_turn_keeps_its_answer(tmp_path):
+CHILD = """
+import sys
+from siri_cli.gateway.broker import GatewayRequest, Ledger
+led = Ledger(sys.argv[1])
+with led.in_flight():
+    led.create(GatewayRequest('jose', 'q', request_id='x'))
+    led.advance('x', 'routed', side_effects=1)
+    led.advance('x', 'submitted')
+    print('ready', flush=True)
+    sys.stdin.readline()
+"""
+
+
+def test_recovery_across_processes_waits_for_live_request_then_resolves_crash(tmp_path):
+    import os
+    import signal
+    import subprocess
+    import sys
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    child = subprocess.Popen([sys.executable, '-c', CHILD, str(tmp_path / 'l.db')], env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == 'ready'
+        led = Ledger(tmp_path / 'l.db')
+        assert led.recover() is None and led.get('x')['state'] == 'submitted'
+        child.send_signal(signal.SIGKILL)
+        child.wait(10)
+        assert led.recover() == [('x', 'uncertain')]
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(10)
+
+
+def test_recovery_with_unopenable_lock_skips(tmp_path):
+    led = Ledger(tmp_path / 'l.db')
+    led.create(GatewayRequest('jose', 'q', request_id='x'))
+    led.recovery_lock.mkdir()
+    assert led.recover() is None and led.get('x')['state'] == 'received'
+
+
+@pytest.mark.parametrize('engine,query', [('siri', 'weather today'), ('foundation_models', 'summarize x')])
+def test_recover_during_live_broker_turn_keeps_its_answer(tmp_path, engine, query):
     seen = []
 
     class Slow(Engine):
         def run(self, route, ticket):
-            seen.append(Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=str(tmp_path / 'turn.lock')))
+            seen.append(Ledger(tmp_path / 'l.db').recover())
             return super().run(route, ticket)
-    broker, _ = make(tmp_path, {'siri': Slow('siri', **SIRI_OK)})
-    out = broker.handle(GatewayRequest('jose', 'weather today'))
-    assert seen == [[]] and out['state'] == 'answered'
+    engines = {'siri': Engine('siri', **SIRI_OK), 'foundation_models': Engine('foundation_models')}
+    engines[engine] = Slow(engine, **(SIRI_OK if engine == 'siri' else {}))
+    broker, _ = make(tmp_path, engines)
+    out = broker.handle(GatewayRequest('jose', query))
+    assert seen == [None] and out['state'] == 'answered' and out['engine'] == engine
     assert broker.ledger.get(out['request_id'])['state'] == 'answered'
 
 
@@ -210,20 +250,10 @@ def test_recover_after_engine_before_ledger_write_keeps_answer(tmp_path, monkeyp
     real, seen = broker_mod.verify, []
 
     def verify(*a, **k):
-        seen.append(Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=str(tmp_path / 'turn.lock')))
+        seen.append(Ledger(tmp_path / 'l.db').recover())
         return real(*a, **k)
     monkeypatch.setattr(broker_mod, 'verify', verify)
     broker, _ = make(tmp_path, {'siri': Engine('siri', **SIRI_OK)})
     out = broker.handle(GatewayRequest('jose', 'weather today'))
-    assert seen == [[]] and out['state'] == 'answered'
+    assert seen == [None] and out['state'] == 'answered'
 
-
-def test_recover_with_unopenable_turn_lock_still_resolves_unsent_rows(tmp_path):
-    led = Ledger(tmp_path / 'l.db')
-    for rid, side, state in (('live', 1, 'submitted'), ('unsent', 0, 'submitted')):
-        led.create(GatewayRequest('jose', 'q', request_id=rid))
-        led.advance(rid, 'routed', side_effects=side)
-        led.advance(rid, state)
-    unopenable = str(tmp_path / 'missing-dir' / 'turn.lock')
-    assert Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=unopenable) == [('unsent', 'failed')]
-    assert led.get('live')['state'] == 'submitted'

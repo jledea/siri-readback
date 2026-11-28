@@ -171,3 +171,20 @@ def test_build_reprobes_on_os_change_and_uses_sdk_without_cli(tmp_path):
     _, reg = build(dict(cfg, state_dir=str(tmp_path / 'b')), probes=lambda: next(results), current_os=lambda: '27.1',
                    which=lambda n: '/usr/bin/fm')
     assert reg.usable('foundation_models')
+
+
+def test_serve_logs_when_recovery_is_skipped(tmp_path, monkeypatch):
+    cfg = tmp_path / 'cfg.json'
+    cfg.write_text(json.dumps({'state_dir': str(tmp_path / 's'), 'principals': {'owner': {'engines': ['foundation_models']}}}))
+    monkeypatch.setattr('siri_cli.gateway.assemble.probe_all', lambda: {'foundation_models': {'state': 'unproven'}})
+    monkeypatch.setattr('siri_cli.gateway.assemble.os_build', lambda: '27.0 (X)')
+    served = []
+    monkeypatch.setattr(agent_api, 'serve_jsonl', lambda *a: served.append(a))
+    runner = CliRunner()
+    with Ledger(tmp_path / 's' / 'ledger.sqlite3').in_flight():
+        res = runner.invoke(main, ['--config', str(cfg), 'serve', '--principal', 'owner'])
+        assert res.exit_code == 0 and 'recovery skipped' in res.stderr and served
+        res = runner.invoke(main, ['--config', str(cfg), 'recover'])
+        assert res.exit_code == 75 and 'recovery skipped' in res.stderr
+    res = runner.invoke(main, ['--config', str(cfg), 'serve', '--principal', 'owner'])
+    assert res.exit_code == 0 and 'recovery skipped' not in res.stderr

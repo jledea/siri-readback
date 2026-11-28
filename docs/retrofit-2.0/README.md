@@ -42,7 +42,7 @@ iMessage / Shortcuts / CLI / agents (JSON-lines, MCP)
 - Every live engine is off by default. Siri and Shortcuts need both the engine
   flag and `live_test_approved: true`; the Foundation Models engine needs its flag.
 - One provider call per request. A side-effecting engine that times out or
-  crashes after submit is `uncertain` and is never re-run, including by `recover`. `recover` skips a submitted live row while any process holds the turn lock, so a slow live request is never read as crashed.
+  crashes after submit is `uncertain` and is never re-run, including by `recover`. Every request holds `<ledger>.recovery.lock` shared until its row is final; `recover` takes it exclusive and non-blocking and does nothing while any request is in flight, so a slow request is never read as crashed (`serve` logs the skip, `recover` exits 75).
 - Shortcuts run only if both the gateway and the principal allow-list name them.
 - Shadow runs only on the Foundation Models engine, are recorded, never delivered.
 - Unknown principals are denied; denied requests never reach an engine.

@@ -7,6 +7,7 @@ outcome (crash, timeout) becomes ``uncertain`` and is never re-run.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import fcntl
 import json
@@ -72,6 +73,7 @@ class Ledger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock
         self.lock = threading.Lock()
+        self.recovery_lock = self.path.with_name(self.path.name + '.recovery.lock')
         self.db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
         self.db.execute('pragma journal_mode=wal')
         self.db.executescript(SCHEMA)
@@ -128,48 +130,42 @@ class Ledger:
             sql, args = sql + ' where request_id=?', (request_id,)
         return [dict(r) for r in self.db.execute(sql, args)]
 
-    def recover(self, stale_after_s=900, turn_lock=TURN_LOCK):
+    @contextlib.contextmanager
+    def in_flight(self):
+        """Shared hold on the recovery lock, for a request from create until its row is final.
+
+        The kernel drops it if the process dies, so a held lock always means a live request.
+        """
+        with open(self.recovery_lock, 'a+') as fh:
+            fcntl.flock(fh, fcntl.LOCK_SH)
+            yield
+
+    def recover(self):
         """Resolve rows a crashed process left open. Never re-runs side effects.
 
-        A submitted side-effecting row is live for as long as some process
-        holds the turn lock, however slow it is; it is only resolved once the
-        lock is free. Other rows touched within ``stale_after_s`` may belong
-        to a worker in another process and are left alone.
+        Returns None and touches nothing while any request on this ledger is in
+        flight in any process, however slow; otherwise every open row is orphaned.
         """
-        out = []
-        cutoff = self.clock() - stale_after_s
-        lease = _try_lock(turn_lock)
         try:
+            fh = open(self.recovery_lock, 'a+')
+        except OSError:
+            return None
+        with fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            out = []
             for row in self.db.execute("select * from transactions where state in ('received','routed','submitted')"
                                        ).fetchall():
                 if row['state'] == 'submitted' and row['side_effects'] != 0:
-                    if lease is None:
-                        continue
                     self.advance(row['request_id'], 'uncertain', error='recovered_after_submit')
                     out.append((row['request_id'], 'uncertain'))
-                elif row['updated_at'] <= cutoff:
+                else:
                     # Nothing reached a side-effecting engine: safe to report as failed for the caller to resubmit.
                     self.advance(row['request_id'], 'failed', error='recovered_before_submit')
                     out.append((row['request_id'], 'failed'))
-        finally:
-            if lease is not None:
-                fcntl.flock(lease, fcntl.LOCK_UN)
-                lease.close()
-        return out
-
-
-def _try_lock(path):
-    """The turn lock if no live turn holds it; None if held or unopenable (e.g. another account owns it)."""
-    try:
-        fh = open(path, 'a+')
-    except OSError:
-        return None
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        fh.close()
-        return None
-    return fh
+            return out
 
 
 class Broker:
@@ -204,6 +200,10 @@ class Broker:
         return principal
 
     def handle(self, request):
+        with self.ledger.in_flight():
+            return self._handle(request)
+
+    def _handle(self, request):
         if not request.request_id:
             request = dataclasses.replace(request, request_id=uuid.uuid4().hex)
         rid = request.request_id
@@ -256,7 +256,6 @@ class Broker:
                 self.ledger.advance(rid, state, error=type(exc).__name__)
                 self._record(route.engine, False, type(exc).__name__)
                 return {'request_id': rid, 'state': state, 'error': type(exc).__name__}
-            # Still under the turn lock, so recovery can't read the row as orphaned before it is final.
             with self.metrics.span(rid, 'verify'):
                 failures = verify(response, request_id=rid, submitted_at=submitted_at, now=self.clock())
             state = 'failed' if failures else 'answered'

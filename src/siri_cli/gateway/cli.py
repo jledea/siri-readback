@@ -13,6 +13,8 @@ from .broker import GatewayRequest
 from .capabilities import os_build, probe_all
 from .metrics import Metrics
 
+RECOVERY_SKIPPED = 'siri-gateway: recovery skipped: requests are in flight on this ledger'
+
 
 @click.group()
 @click.option('--config', type=click.Path(dir_okay=False), default=None)
@@ -52,7 +54,11 @@ def ask(cfg, query, principal, channel, timeout):
 def recover(cfg):
     """Resolve transactions left open by a crash. Never re-runs a submitted request."""
     broker, _ = build(cfg)
-    click.echo(json.dumps(broker.ledger.recover(turn_lock=broker.turn_lock)))
+    result = broker.ledger.recover()
+    if result is None:
+        click.echo(RECOVERY_SKIPPED, err=True)
+        sys.exit(75)
+    click.echo(json.dumps(result))
 
 
 @main.command()
@@ -74,5 +80,6 @@ def serve(cfg, principal, mcp):
     broker, registry = build(cfg)
     if principal not in broker.principals:
         raise click.UsageError(f'unknown principal {principal!r}')
-    broker.ledger.recover(turn_lock=broker.turn_lock)
+    if broker.ledger.recover() is None:
+        click.echo(RECOVERY_SKIPPED, err=True)
     (agent_api.serve_mcp if mcp else agent_api.serve_jsonl)(broker, registry, principal)
