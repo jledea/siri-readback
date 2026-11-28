@@ -26,12 +26,12 @@ class Engine:
 SIRI_OK = dict(fresh_turn=True, scoped=True, identity_verified=True)
 
 
-def make(tmp_path, engines, principals=None, shadow=None):
+def make(tmp_path, engines, principals=None, shadow=None, classifier=None):
     reg = CapabilityRegistry(tmp_path / 'caps.json')
     reg.refresh({e: {'state': 'unproven'} for e in ('siri', 'foundation_models', 'shortcuts')}, 'test')
     principals = principals or [Principal('jose', frozenset({'siri', 'foundation_models', 'shortcuts'}), frozenset({'Brief'}))]
-    return Broker(Router(reg), engines, Ledger(tmp_path / 'l.db'), principals, workdir=tmp_path / 'w',
-                  shadow_engine=shadow), reg
+    return Broker(Router(reg, classifier=classifier), engines, Ledger(tmp_path / 'l.db'), principals,
+                  workdir=tmp_path / 'w', shadow_engine=shadow, turn_lock=str(tmp_path / 'turn.lock')), reg
 
 
 def test_answer_is_recorded_and_proves_capability(tmp_path):
@@ -105,8 +105,9 @@ def test_recovery_after_crash(tmp_path):
             led.advance(rid, state, side_effects=side)
     led.create(GatewayRequest('jose', 'q', request_id='done'))
     led.advance('done', 'answered')
-    assert sorted(Ledger(tmp_path / 'l.db').recover()) == [('a', 'uncertain'), ('b', 'failed'), ('c', 'failed'), ('d', 'failed')]
-    assert led.get('done')['state'] == 'answered' and Ledger(tmp_path / 'l.db').recover() == []
+    assert Ledger(tmp_path / 'l.db').recover() == []
+    assert sorted(Ledger(tmp_path / 'l.db').recover(stale_after_s=0)) == [('a', 'uncertain'), ('b', 'failed'), ('c', 'failed'), ('d', 'failed')]
+    assert led.get('done')['state'] == 'answered' and Ledger(tmp_path / 'l.db').recover(stale_after_s=0) == []
 
 
 def test_shadow_execution_records_but_never_delivers(tmp_path):
@@ -122,3 +123,53 @@ def test_shadow_execution_records_but_never_delivers(tmp_path):
     assert broker.ledger.shadows('w3') == []
     spans = {s['span'] for s in broker.metrics.spans}
     assert {'route', 'engine:siri', 'verify', 'shadow:foundation_models'} <= spans
+
+
+def test_request_ids_cannot_escape_workdir(tmp_path):
+    broker, _ = make(tmp_path, {'foundation_models': Engine('foundation_models')})
+    for bad in ('../../etc', 'a/b', '.', 'x' * 65):
+        with pytest.raises(RelayFailure, match='invalid_request_id'):
+            broker.handle(GatewayRequest('jose', 'summarize x', request_id=bad))
+    assert broker.ledger.recent() == []
+
+
+def test_engine_gets_existing_directory(tmp_path):
+    seen = []
+
+    class Dir(Engine):
+        def run(self, route, ticket):
+            seen.append(ticket.directory.is_dir())
+            return super().run(route, ticket)
+    broker, _ = make(tmp_path, {'foundation_models': Dir('foundation_models')})
+    broker.handle(GatewayRequest('jose', 'summarize x'))
+    assert seen == [True]
+
+
+def test_identity_and_quota_checked_before_classifier(tmp_path):
+    calls = []
+    p = [Principal('pager', frozenset({'foundation_models', 'siri'}), max_per_hour=0)]
+    broker, _ = make(tmp_path, {}, principals=p, classifier=lambda q, c: calls.append(q) or 'siri')
+    assert broker.handle(GatewayRequest('stranger', 'who wrote hamlet'))['error'] == 'unknown_principal'
+    assert broker.handle(GatewayRequest('pager', 'who wrote hamlet'))['error'] == 'rate_limited'
+    assert calls == []
+
+
+def test_siri_failure_after_submit_is_uncertain(tmp_path):
+    for code in ('deadline', 'wrong_turn', 'capture_failed'):
+        broker, _ = make(tmp_path / code, {'siri': Engine('siri', exc=RelayFailure(code))})
+        assert broker.handle(GatewayRequest('jose', 'weather today'))['state'] == 'uncertain'
+    broker, _ = make(tmp_path / 'off', {'siri': Engine('siri', exc=RelayFailure('live_siri_disabled'))})
+    assert broker.handle(GatewayRequest('jose', 'weather today'))['state'] == 'failed'
+
+
+def test_live_turn_lock_is_shared_across_processes(tmp_path):
+    import fcntl
+    siri = Engine('siri', **SIRI_OK)
+    broker, _ = make(tmp_path, {'siri': siri, 'foundation_models': Engine('foundation_models')})
+    with open(tmp_path / 'turn.lock', 'a+') as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        out = broker.handle(GatewayRequest('jose', 'weather today', timeout_s=0.1))
+        assert out == {'request_id': out['request_id'], 'state': 'failed', 'error': 'engine_busy'} and siri.calls == []
+        # Side-effect-free engines do not take the live turn lock.
+        assert broker.handle(GatewayRequest('jose', 'summarize x'))['state'] == 'answered'
+    assert broker.handle(GatewayRequest('jose', 'weather now'))['state'] == 'answered'

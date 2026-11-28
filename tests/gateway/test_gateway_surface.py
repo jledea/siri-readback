@@ -95,7 +95,8 @@ def broker(tmp_path):
     reg = CapabilityRegistry(tmp_path / 'c.json')
     reg.refresh({'foundation_models': {'state': 'unproven', 'detail': 'fm CLI present'}}, '27.0')
     return Broker(Router(reg), {'foundation_models': FM()}, Ledger(tmp_path / 'l.db'),
-                  [Principal('council')], workdir=tmp_path / 'w', metrics=Metrics(tmp_path / 'm.jsonl')), reg
+                  [Principal('council'), Principal('pager')], workdir=tmp_path / 'w',
+                  metrics=Metrics(tmp_path / 'm.jsonl'), turn_lock=str(tmp_path / 'turn.lock')), reg
 
 
 def test_agent_jsonl_and_console(tmp_path):
@@ -105,11 +106,18 @@ def test_agent_jsonl_and_console(tmp_path):
              json.dumps({'id': 3, 'method': 'recent'}), json.dumps({'id': 4, 'method': 'capabilities'}),
              json.dumps({'id': 5, 'method': 'nope'}), 'not json', '']
     out = io.StringIO()
-    agent_api.serve_jsonl(b, reg, io.StringIO('\n'.join(lines)), out)
+    agent_api.serve_jsonl(b, reg, 'council', io.StringIO('\n'.join(lines)), out)
     got = [json.loads(line) for line in out.getvalue().splitlines()]
     assert got[0]['result']['state'] == 'answered' and got[1]['result']['state'] == 'answered'
     assert got[2]['result'][0]['request_id'] == 'q1' and got[3]['result']['os'] == '27.0'
     assert 'unknown method' in got[4]['error'] and got[5]['id'] is None and len(got) == 6
+    out = io.StringIO()
+    lines = [json.dumps({'id': 1, 'method': 'ask', 'params': {'principal': 'council', 'query': 'summarize y'}}),
+             json.dumps({'id': 2, 'method': 'status', 'params': {'request_id': 'q1'}}),
+             json.dumps({'id': 3, 'method': 'recent'})]
+    agent_api.serve_jsonl(b, reg, 'pager', io.StringIO('\n'.join(lines)), out)
+    got = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert 'principal is fixed' in got[0]['error'] and 'unknown request' in got[1]['error'] and got[2]['result'] == []
     page = console.render(b.ledger, reg, Metrics.load(tmp_path / 'm.jsonl'))
     assert 'summarize &lt;b&gt;x&lt;/b&gt;' in page and 'engine:foundation_models' in page and '<b>x' not in page
 
@@ -122,9 +130,9 @@ def test_cli_offline_paths(tmp_path, monkeypatch):
     monkeypatch.setattr('siri_cli.gateway.cli.os_build', lambda: '27.0 (X)')
     res = runner.invoke(main, ['--config', str(cfg), 'capabilities'])
     assert res.exit_code == 0 and json.loads(res.output)['os'] == '27.0 (X)'
-    # Engines are disabled by default: nothing runs, request is recorded as failed.
+    # Engines are disabled by default: nothing is routed or run.
     res = runner.invoke(main, ['--config', str(cfg), 'ask', 'summarize hi'])
-    assert res.exit_code == 1 and 'foundation_models_disabled' in res.output
+    assert res.exit_code == 1 and '"denied"' in res.output and 'no usable engine' in res.output
     res = runner.invoke(main, ['--config', str(cfg), 'console'])
     assert res.exit_code == 0 and (tmp_path / 's' / 'console.html').exists()
     assert runner.invoke(main, ['--config', str(cfg), 'recover']).output.strip() == '[]'
@@ -134,8 +142,27 @@ def test_siri_needs_live_approval(tmp_path):
     from siri_cli.gateway.assemble import build, load_config
     cfg = load_config(None)
     cfg.update(state_dir=str(tmp_path), engines={'siri': True, 'shortcuts': True, 'foundation_models': False})
-    b, _ = build(cfg)
+    fake = dict(probes=lambda: {'siri': {'state': 'unproven'}, 'foundation_models': {'state': 'unproven'}},
+                current_os=lambda: '27.0')
+    b, reg = build(cfg, **fake)
+    assert reg.data['os'] == '27.0' and reg.usable('siri')
     assert 'siri' not in b.engines and not b.engines['shortcuts'].live_enabled
     cfg['live_test_approved'] = True
-    b, _ = build(cfg, siri_provider=lambda t: None)
+    b, _ = build(cfg, siri_provider=lambda t: None, **fake)
     assert 'siri' in b.engines and b.engines['shortcuts'].live_enabled
+    assert b.router.enabled == {'siri', 'shortcuts'}
+
+
+def test_build_reprobes_on_os_change_and_uses_sdk_without_cli(tmp_path):
+    from siri_cli.gateway.assemble import build, load_config
+    cfg = load_config(None)
+    cfg.update(state_dir=str(tmp_path), engines={'siri': False, 'shortcuts': False, 'foundation_models': True})
+    probes = []
+    probe = lambda: probes.append(1) or {'foundation_models': {'state': 'unproven'}}
+    sdk = object()
+    b, _ = build(cfg, probes=probe, current_os=lambda: '27.0', which=lambda n: None, sdk_loader=lambda: sdk)
+    assert b.engines['foundation_models'].sdk is sdk and b.router.enabled == {'foundation_models'}
+    build(cfg, probes=probe, current_os=lambda: '27.0', which=lambda n: '/usr/bin/fm')
+    assert len(probes) == 1
+    b, reg = build(cfg, probes=probe, current_os=lambda: '27.1', which=lambda n: '/usr/bin/fm')
+    assert len(probes) == 2 and reg.data['os'] == '27.1' and b.engines['foundation_models'].sdk is None

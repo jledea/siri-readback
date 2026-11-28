@@ -38,13 +38,17 @@ class Route:
 
 
 class Router:
-    def __init__(self, registry=None, *, classifier=None, intent_shortcuts=None):
+    def __init__(self, registry=None, *, classifier=None, intent_shortcuts=None, enabled=None):
         self.registry = registry
+        # Engines configured to run here; None means all. Hardware support alone is not enough.
+        self.enabled = None if enabled is None else frozenset(enabled)
         self.classifier = classifier
         # App Intents are reached through Shortcuts actions: intent -> shortcut.
         self.intent_shortcuts = dict(intent_shortcuts or {})
 
     def _usable(self, engine):
+        if self.enabled is not None and engine not in self.enabled:
+            return False
         return self.registry is None or self.registry.usable(engine)
 
     def route(self, query):

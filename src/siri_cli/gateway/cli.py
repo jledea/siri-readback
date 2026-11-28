@@ -67,9 +67,12 @@ def console(cfg, out):
 
 
 @main.command()
+@click.option('--principal', required=True, help='Principal every request on this server runs as.')
 @click.option('--mcp', is_flag=True, help='Serve MCP over stdio instead of JSON lines.')
 @click.pass_obj
-def serve(cfg, mcp):
+def serve(cfg, principal, mcp):
     broker, registry = build(cfg)
+    if principal not in broker.principals:
+        raise click.UsageError(f'unknown principal {principal!r}')
     broker.ledger.recover()
-    (agent_api.serve_mcp if mcp else agent_api.serve_jsonl)(broker, registry)
+    (agent_api.serve_mcp if mcp else agent_api.serve_jsonl)(broker, registry, principal)

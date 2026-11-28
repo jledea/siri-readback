@@ -8,7 +8,9 @@ outcome (crash, timeout) becomes ``uncertain`` and is never re-run.
 from __future__ import annotations
 
 import dataclasses
+import fcntl
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -19,6 +21,12 @@ from ..relay import Incoming, RelayFailure, Ticket
 from .metrics import Metrics
 from .verify import verify
 
+REQUEST_ID = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+# Shared with relay.py: one live Siri/Shortcuts turn per Mac session, across processes.
+TURN_LOCK = '/tmp/siri-cli-current-turn.lock'
+# Failures that prove the engine never received the request.
+PRE_SUBMIT = frozenset({'live_siri_disabled', 'live_shortcuts_disabled', 'shortcut_not_allowed', 'engine_unavailable',
+                        'foundation_models_disabled', 'engine_busy'})
 TERMINAL = ('answered', 'failed', 'uncertain', 'delivered', 'denied')
 ORDER = ('received', 'routed', 'submitted', 'answered', 'failed', 'uncertain', 'denied', 'delivered')
 SCHEMA = '''
@@ -99,8 +107,13 @@ class Ledger:
         row = self.db.execute('select * from transactions where request_id=?', (request_id,)).fetchone()
         return dict(row) if row else None
 
-    def recent(self, limit=50):
-        return [dict(r) for r in self.db.execute('select * from transactions order by created_at desc limit ?', (limit,))]
+    def recent(self, limit=50, principal=None):
+        if principal is None:
+            rows = self.db.execute('select * from transactions order by created_at desc limit ?', (limit,))
+        else:
+            rows = self.db.execute('select * from transactions where principal=? order by created_at desc limit ?',
+                                   (principal, limit))
+        return [dict(r) for r in rows]
 
     def count_since(self, principal, since):
         return self.db.execute("select count(*) from transactions where principal=? and created_at>=? and state!='denied'",
@@ -117,10 +130,16 @@ class Ledger:
             sql, args = sql + ' where request_id=?', (request_id,)
         return [dict(r) for r in self.db.execute(sql, args)]
 
-    def recover(self):
-        """Resolve rows a crashed process left open. Never re-runs side effects."""
+    def recover(self, stale_after_s=900):
+        """Resolve rows a crashed process left open. Never re-runs side effects.
+
+        Rows touched within ``stale_after_s`` may belong to a live worker in
+        another process and are left alone.
+        """
         out = []
-        for row in self.db.execute("select * from transactions where state in ('received','routed','submitted')").fetchall():
+        cutoff = self.clock() - stale_after_s
+        for row in self.db.execute("select * from transactions where state in ('received','routed','submitted')"
+                                   " and updated_at<=?", (cutoff,)).fetchall():
             if row['state'] == 'submitted' and row['side_effects'] != 0:
                 self.advance(row['request_id'], 'uncertain', error='recovered_after_submit')
                 out.append((row['request_id'], 'uncertain'))
@@ -133,7 +152,7 @@ class Ledger:
 
 class Broker:
     def __init__(self, router, engines, ledger, principals, *, workdir, metrics=None, shadow_engine=None,
-                 clock=time.time, monotonic=time.monotonic):
+                 clock=time.time, monotonic=time.monotonic, turn_lock=TURN_LOCK):
         self.router = router
         self.engines = dict(engines)
         self.ledger = ledger
@@ -144,26 +163,35 @@ class Broker:
         self.clock = clock
         self.monotonic = monotonic
         self.serial = threading.Lock()
+        self.turn_lock = turn_lock
 
-    def authorize(self, request, route):
+    def admit(self, request):
         principal = self.principals.get(request.principal)
         if principal is None:
             raise PermissionDenied('unknown_principal')
+        if self.ledger.count_since(principal.id, self.clock() - 3600) > principal.max_per_hour:
+            raise PermissionDenied('rate_limited')
+        return principal
+
+    def authorize(self, request, route):
+        principal = self.principals[request.principal]
         if route.engine not in principal.engines:
             raise PermissionDenied(f'engine_not_permitted:{route.engine}')
         if route.engine == 'shortcuts' and route.shortcut not in principal.shortcuts:
             raise PermissionDenied('shortcut_not_permitted')
-        if self.ledger.count_since(principal.id, self.clock() - 3600) > principal.max_per_hour:
-            raise PermissionDenied('rate_limited')
         return principal
 
     def handle(self, request):
         if not request.request_id:
             request = dataclasses.replace(request, request_id=uuid.uuid4().hex)
         rid = request.request_id
+        if not REQUEST_ID.match(rid):
+            raise RelayFailure('invalid_request_id')
         self.ledger.create(request)
         submitted_at = self.clock()
         try:
+            # Identity and quota before any routing work (the router may run a model).
+            self.admit(request)
             with self.metrics.span(rid, 'route'):
                 route = self.router.route(request.query)
             self.authorize(request, route)
@@ -178,18 +206,26 @@ class Broker:
             self.ledger.advance(rid, 'failed', error='engine_not_configured')
             return {'request_id': rid, 'state': 'failed', 'error': 'engine_not_configured'}
         directory = self.workdir / rid
+        directory.mkdir(parents=True, exist_ok=True)
         ticket = Ticket(rid, Incoming(rid, request.conversation_id or request.principal, route.query,
                                       request.timeout_s, request.channel, request.principal),
                         directory, self.monotonic() + request.timeout_s, threading.Event())
         # One live turn at a time: Siri and Shortcuts share one user session.
-        with self.serial:
+        lease = _FileLease(self.turn_lock if route.side_effects else None, ticket, self.monotonic)
+        try:
+            lease.acquire()
+        except RelayFailure as exc:
+            self.ledger.advance(rid, 'failed', error=str(exc.args[0]))
+            return {'request_id': rid, 'state': 'failed', 'error': str(exc.args[0])}
+        with self.serial, lease:
             self.ledger.advance(rid, 'submitted')
             try:
                 with self.metrics.span(rid, f'engine:{route.engine}'):
                     response = engine.run(route, ticket)
             except RelayFailure as exc:
                 code = exc.args[0] if exc.args else 'failed'
-                state = 'uncertain' if code == 'submission_uncertain' and route.side_effects else 'failed'
+                # Siri and Shortcuts may have acted even when they report deadline or a bad turn.
+                state = 'uncertain' if route.side_effects and code not in PRE_SUBMIT else 'failed'
                 self.ledger.advance(rid, state, error=str(code))
                 self._record(route.engine, False, code)
                 return {'request_id': rid, 'state': state, 'error': str(code)}
@@ -240,3 +276,30 @@ def _similar(a, b, threshold=0.5):
     if not wa or not wb:
         return False
     return len(wa & wb) / len(wa | wb) >= threshold
+
+
+class _FileLease:
+    def __init__(self, path, ticket, monotonic):
+        self.path, self.ticket, self.monotonic, self.fh = path, ticket, monotonic, None
+
+    def acquire(self):
+        if self.path is None:
+            return self
+        self.fh = open(self.path, 'a+')
+        while True:
+            try:
+                fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if self.monotonic() >= self.ticket.deadline or self.ticket.cancel.is_set():
+                    self.fh.close()
+                    raise RelayFailure('engine_busy')
+                time.sleep(0.02)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.fh is not None:
+            fcntl.flock(self.fh, fcntl.LOCK_UN)
+            self.fh.close()

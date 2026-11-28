@@ -62,3 +62,10 @@ def test_foundation_model_classifier_wrapper():
     assert foundation_model_classifier(respond)('q', ('siri', 'foundation_models')) == 'siri'
     assert 'siri, foundation_models' in seen['prompt'] and seen['schema']['required'] == ['engine']
     assert foundation_model_classifier(lambda p, s: 'nope')('q', ('siri',)) is None
+
+
+def test_router_skips_engines_not_enabled_here():
+    r = Router(Reg('siri', 'foundation_models'), enabled={'foundation_models'})
+    assert r.route('Who wrote Hamlet').engine == 'foundation_models'
+    with pytest.raises(LookupError):
+        r.route('@siri: hi')
