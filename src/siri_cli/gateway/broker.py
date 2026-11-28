@@ -128,24 +128,44 @@ class Ledger:
             sql, args = sql + ' where request_id=?', (request_id,)
         return [dict(r) for r in self.db.execute(sql, args)]
 
-    def recover(self, stale_after_s=900):
+    def recover(self, stale_after_s=900, turn_lock=TURN_LOCK):
         """Resolve rows a crashed process left open. Never re-runs side effects.
 
-        Rows touched within ``stale_after_s`` may belong to a live worker in
-        another process and are left alone.
+        A submitted side-effecting row is live for as long as some process
+        holds the turn lock, however slow it is; it is only resolved once the
+        lock is free. Other rows touched within ``stale_after_s`` may belong
+        to a worker in another process and are left alone.
         """
         out = []
         cutoff = self.clock() - stale_after_s
-        for row in self.db.execute("select * from transactions where state in ('received','routed','submitted')"
-                                   " and updated_at<=?", (cutoff,)).fetchall():
-            if row['state'] == 'submitted' and row['side_effects'] != 0:
-                self.advance(row['request_id'], 'uncertain', error='recovered_after_submit')
-                out.append((row['request_id'], 'uncertain'))
-            else:
-                # Nothing reached a side-effecting engine: safe to report as failed for the caller to resubmit.
-                self.advance(row['request_id'], 'failed', error='recovered_before_submit')
-                out.append((row['request_id'], 'failed'))
+        lease = _try_lock(turn_lock)
+        try:
+            for row in self.db.execute("select * from transactions where state in ('received','routed','submitted')"
+                                       ).fetchall():
+                if row['state'] == 'submitted' and row['side_effects'] != 0:
+                    if lease is None:
+                        continue
+                    self.advance(row['request_id'], 'uncertain', error='recovered_after_submit')
+                    out.append((row['request_id'], 'uncertain'))
+                elif row['updated_at'] <= cutoff:
+                    # Nothing reached a side-effecting engine: safe to report as failed for the caller to resubmit.
+                    self.advance(row['request_id'], 'failed', error='recovered_before_submit')
+                    out.append((row['request_id'], 'failed'))
+        finally:
+            if lease is not None:
+                fcntl.flock(lease, fcntl.LOCK_UN)
+                lease.close()
         return out
+
+
+def _try_lock(path):
+    fh = open(path, 'a+')
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
 
 
 class Broker:

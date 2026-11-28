@@ -105,9 +105,38 @@ def test_recovery_after_crash(tmp_path):
             led.advance(rid, state, side_effects=side)
     led.create(GatewayRequest('jose', 'q', request_id='done'))
     led.advance('done', 'answered')
-    assert Ledger(tmp_path / 'l.db').recover() == []
-    assert sorted(Ledger(tmp_path / 'l.db').recover(stale_after_s=0)) == [('a', 'uncertain'), ('b', 'failed'), ('c', 'failed'), ('d', 'failed')]
-    assert led.get('done')['state'] == 'answered' and Ledger(tmp_path / 'l.db').recover(stale_after_s=0) == []
+    lock = str(tmp_path / 'turn.lock')
+    # Free turn lock: no live turn anywhere, so the submitted side-effecting row is orphaned at any age.
+    assert Ledger(tmp_path / 'l.db').recover(turn_lock=lock) == [('a', 'uncertain')]
+    assert sorted(Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=lock)) == [('b', 'failed'), ('c', 'failed'), ('d', 'failed')]
+    assert led.get('done')['state'] == 'answered' and Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=lock) == []
+
+
+def test_recovery_leaves_slow_live_turn_alone(tmp_path):
+    import fcntl
+    led, lock = Ledger(tmp_path / 'l.db'), tmp_path / 'turn.lock'
+    led.create(GatewayRequest('jose', 'q', request_id='slow'))
+    led.advance('slow', 'routed', side_effects=1)
+    led.advance('slow', 'submitted')
+    with open(lock, 'a+') as live:
+        fcntl.flock(live, fcntl.LOCK_EX)
+        # However old the row, a held turn lock means a live worker still owns it.
+        assert Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=str(lock)) == []
+        assert led.get('slow')['state'] == 'submitted'
+    assert Ledger(tmp_path / 'l.db').recover(turn_lock=str(lock)) == [('slow', 'uncertain')]
+
+
+def test_recover_during_live_broker_turn_keeps_its_answer(tmp_path):
+    seen = []
+
+    class Slow(Engine):
+        def run(self, route, ticket):
+            seen.append(Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=str(tmp_path / 'turn.lock')))
+            return super().run(route, ticket)
+    broker, _ = make(tmp_path, {'siri': Slow('siri', **SIRI_OK)})
+    out = broker.handle(GatewayRequest('jose', 'weather today'))
+    assert seen == [[]] and out['state'] == 'answered'
+    assert broker.ledger.get(out['request_id'])['state'] == 'answered'
 
 
 def test_shadow_execution_records_but_never_delivers(tmp_path):

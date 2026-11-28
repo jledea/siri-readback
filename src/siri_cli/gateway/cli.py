@@ -52,7 +52,7 @@ def ask(cfg, query, principal, channel, timeout):
 def recover(cfg):
     """Resolve transactions left open by a crash. Never re-runs a submitted request."""
     broker, _ = build(cfg)
-    click.echo(json.dumps(broker.ledger.recover()))
+    click.echo(json.dumps(broker.ledger.recover(turn_lock=broker.turn_lock)))
 
 
 @main.command()
@@ -74,5 +74,5 @@ def serve(cfg, principal, mcp):
     broker, registry = build(cfg)
     if principal not in broker.principals:
         raise click.UsageError(f'unknown principal {principal!r}')
-    broker.ledger.recover()
+    broker.ledger.recover(turn_lock=broker.turn_lock)
     (agent_api.serve_mcp if mcp else agent_api.serve_jsonl)(broker, registry, principal)
