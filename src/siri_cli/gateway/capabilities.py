@@ -2,7 +2,8 @@
 
 Probes are injectable so the registry is testable on Linux. Observed outcomes
 update per-operation success/failure counts; a capability that has never
-succeeded on the installed OS build is ``unproven``, never ``available``.
+succeeded on the installed OS build is ``unproven``, never ``available``;
+one that has succeeded is ``available`` even if a later probe disagrees.
 """
 from __future__ import annotations
 
@@ -122,14 +123,14 @@ class CapabilityRegistry:
         return self.data['engines'].get(engine, {}).get('state', 'unavailable')
 
     def state(self, engine, operation=None):
-        base = self.engine_state(engine)
-        if base == 'unavailable':
-            return 'unavailable'
         if operation is None:
             ops = [v for k, v in self.data['operations'].items() if k.startswith(engine + ':')]
         else:
             ops = [self.data['operations'].get(f'{engine}:{operation}', {})]
-        return 'available' if any(o.get('ok') for o in ops) else 'unproven'
+        # A success on this OS build outranks a probe, which may come from a shell with a different PATH.
+        if any(o.get('ok') for o in ops):
+            return 'available'
+        return 'unavailable' if self.engine_state(engine) == 'unavailable' else 'unproven'
 
     def usable(self, engine):
         return self.state(engine) != 'unavailable'

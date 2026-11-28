@@ -40,8 +40,10 @@ def test_registry_proves_operations_and_resets_on_os_change(tmp_path):
     assert reloaded.state('shortcuts', 'respond') == 'available' and reloaded.shortcuts() == ['Ask']
     reloaded.refresh(probes, '27.1')
     assert reloaded.state('shortcuts') == 'unproven'
-    reg.record('siri', 'respond', True)
     assert reg.state('siri') == 'unavailable'
+    # A real success on this OS build is stronger evidence than the probe.
+    reg.record('siri', 'respond', True)
+    assert reg.state('siri') == 'available'
 
 
 def test_probe_all_uses_overrides():
@@ -59,3 +61,15 @@ def test_refresh_keeps_proof_recorded_by_another_process(tmp_path):
     assert CapabilityRegistry(path).state('foundation_models') == 'available'
     stale.record('siri', 'ask', False, 'x')
     assert CapabilityRegistry(path).data['operations']['foundation_models:respond']['ok'] == 1
+
+
+def test_probe_from_another_shell_does_not_disable_proven_engine(tmp_path):
+    path = tmp_path / 'caps.json'
+    server = CapabilityRegistry(path)
+    server.refresh({'foundation_models': {'state': 'unproven'}}, '27.0')
+    server.record('foundation_models', 'respond', True)
+    CapabilityRegistry(path).refresh({'foundation_models': {'state': 'unavailable'}}, '27.0')
+    server.record('foundation_models', 'respond', True)
+    assert server.usable('foundation_models') and server.state('foundation_models') == 'available'
+    CapabilityRegistry(path).refresh({'foundation_models': {'state': 'unavailable'}}, '27.1')
+    assert CapabilityRegistry(path).state('foundation_models') == 'unavailable'
