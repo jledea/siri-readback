@@ -35,7 +35,7 @@ iMessage / Shortcuts / CLI / agents (JSON-lines, MCP)
 | `observer.py` | `Settler` (pure) plus `AXEventSource` (AXObserver run loop) to replace fixed polling. |
 | `replay.py` | Record a live port to a JSON cassette (files embedded), replay it offline in strict call order. |
 | `metrics.py`, `console.py` | Per-request spans to JSONL; static HTML console of engines, latency, ledger, shadows. |
-| `agent_api.py`, `cli.py` | `siri-gateway capabilities | ask | recover | console | serve [--mcp]`. |
+| `agent_api.py`, `cli.py` | `siri-gateway capabilities | ask | recover | console | serve --principal ID [--mcp]`; a server runs as one principal and sees only its rows. |
 
 ## Safety
 
