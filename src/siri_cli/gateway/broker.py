@@ -166,16 +166,9 @@ class Ledger:
         except OSError:
             return None
         with fh, gate:
-            fcntl.flock(gate, fcntl.LOCK_EX)
             until = time.monotonic() + drain_s
-            while True:
-                try:
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= until:
-                        return None
-                    time.sleep(0.01)
+            if not (_lock_exclusive_by(gate, until) and _lock_exclusive_by(fh, until)):
+                return None
             out = []
             for row in self.db.execute("select * from transactions where state in ('received','routed','submitted')"
                                        ).fetchall():
@@ -187,6 +180,17 @@ class Ledger:
                     self.advance(row['request_id'], 'failed', error='recovered_before_submit')
                     out.append((row['request_id'], 'failed'))
             return out
+
+
+def _lock_exclusive_by(fh, until):
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= until:
+                return False
+            time.sleep(0.01)
 
 
 class Broker:

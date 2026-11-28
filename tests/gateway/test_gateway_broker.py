@@ -324,3 +324,17 @@ def test_recover_is_not_starved_by_overlapping_requests(tmp_path):
         stop.set()
         for w in workers:
             w.join(5)
+
+
+def test_recover_wait_limit_covers_a_gate_held_by_another_recovery(tmp_path):
+    import fcntl
+    led = Ledger(tmp_path / 'l.db')
+    led.create(GatewayRequest('jose', 'q', request_id='orphan'))
+    with open(led.recovery_gate, 'a+') as gate:
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        start = time.monotonic()
+        assert Ledger(tmp_path / 'l.db').recover() is None
+        assert Ledger(tmp_path / 'l.db').recover(0.2, drain_s=0.05, interval_s=0.05) is None
+        assert time.monotonic() - start < 1
+    assert led.get('orphan')['state'] == 'received'
+    assert led.recover() == [('orphan', 'failed')]
