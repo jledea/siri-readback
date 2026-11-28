@@ -73,3 +73,15 @@ def test_probe_from_another_shell_does_not_disable_proven_engine(tmp_path):
     assert server.usable('foundation_models') and server.state('foundation_models') == 'available'
     CapabilityRegistry(path).refresh({'foundation_models': {'state': 'unavailable'}}, '27.1')
     assert CapabilityRegistry(path).state('foundation_models') == 'unavailable'
+
+
+def test_launch_failure_after_success_hands_back_to_probe(tmp_path):
+    reg = CapabilityRegistry(tmp_path / 'caps.json')
+    reg.refresh({'foundation_models': {'state': 'unavailable'}}, '27.0')
+    reg.record('foundation_models', 'respond', True)
+    reg.record('foundation_models', 'respond', False, 'fm_failed')
+    assert reg.state('foundation_models') == 'available'
+    reg.record('foundation_models', 'respond', False, 'engine_unavailable')
+    assert not reg.usable('foundation_models')
+    reg.record('foundation_models', 'respond', True)
+    assert reg.usable('foundation_models')

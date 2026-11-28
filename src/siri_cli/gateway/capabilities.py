@@ -72,6 +72,10 @@ def probe_siri(exists=lambda p: Path(p).exists(), pid_finder=None):
     return {'state': 'unproven', 'detail': 'Siri AI app running' if running else 'Siri present', 'running': running}
 
 
+def _launch_lost(op):
+    return op.get('last_ok') is False and op.get('last_error') == 'engine_unavailable'
+
+
 class CapabilityRegistry:
     def __init__(self, path, *, clock=time.time):
         self.path = Path(path)
@@ -115,6 +119,7 @@ class CapabilityRegistry:
         with self._update() as data:
             op = data['operations'].setdefault(key, {'ok': 0, 'failed': 0, 'last_error': None})
             op['ok' if ok else 'failed'] += 1
+            op['last_ok'] = ok
             if not ok:
                 op['last_error'] = error
             op['last_at'] = self.clock()
@@ -127,8 +132,9 @@ class CapabilityRegistry:
             ops = [v for k, v in self.data['operations'].items() if k.startswith(engine + ':')]
         else:
             ops = [self.data['operations'].get(f'{engine}:{operation}', {})]
-        # A success on this OS build outranks a probe, which may come from a shell with a different PATH.
-        if any(o.get('ok') for o in ops):
+        # A success on this OS build outranks a probe, which may come from a shell with a different PATH,
+        # until the engine fails to launch at all (e.g. uninstalled); then the probe decides again.
+        if any(o.get('ok') and not _launch_lost(o) for o in ops):
             return 'available'
         return 'unavailable' if self.engine_state(engine) == 'unavailable' else 'unproven'
 
