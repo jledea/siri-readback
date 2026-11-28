@@ -159,7 +159,11 @@ class Ledger:
 
 
 def _try_lock(path):
-    fh = open(path, 'a+')
+    """The turn lock if no live turn holds it; None if held or unopenable (e.g. another account owns it)."""
+    try:
+        fh = open(path, 'a+')
+    except OSError:
+        return None
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
