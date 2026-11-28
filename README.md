@@ -10,6 +10,10 @@ The latest live local readback test **did not capture a result**: a bounds guard
 
 Fresh-turn identity, history exclusion, crop containment, deadlines and uncertain-send handling are intentional safeguards. A failed guard is not permission to reuse an old answer, retry an uncertain submission, or send conversation history.
 
+## Retrofit 2.0 gateway
+
+`siri-gateway` adds a local broker, router, and native Shortcuts and Foundation Models engines in front of the strict Siri path. Live engines are off by default. See [docs/retrofit-2.0](docs/retrofit-2.0/README.md), including what still needs Mac verification.
+
 ## Development
 
 Use your own disposable Python environment on Linux or macOS with the dependencies in `pyproject.toml` (including the `dev` extra). Node.js is needed for the generic service-adapter tests. With that environment active, run only the offline suite from this directory:

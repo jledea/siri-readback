@@ -23,6 +23,7 @@ dev = ["pytest>=7.0", "pytest-mock>=3.0"]
 
 [project.scripts]
 siri-readback = "siri_cli.cli:main"
+siri-gateway = "siri_cli.gateway.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
