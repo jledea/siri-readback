@@ -203,3 +203,27 @@ def test_live_turn_lock_is_shared_across_processes(tmp_path):
         # Side-effect-free engines do not take the live turn lock.
         assert broker.handle(GatewayRequest('jose', 'summarize x'))['state'] == 'answered'
     assert broker.handle(GatewayRequest('jose', 'weather now'))['state'] == 'answered'
+
+
+def test_recover_after_engine_before_ledger_write_keeps_answer(tmp_path, monkeypatch):
+    from siri_cli.gateway import broker as broker_mod
+    real, seen = broker_mod.verify, []
+
+    def verify(*a, **k):
+        seen.append(Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=str(tmp_path / 'turn.lock')))
+        return real(*a, **k)
+    monkeypatch.setattr(broker_mod, 'verify', verify)
+    broker, _ = make(tmp_path, {'siri': Engine('siri', **SIRI_OK)})
+    out = broker.handle(GatewayRequest('jose', 'weather today'))
+    assert seen == [[]] and out['state'] == 'answered'
+
+
+def test_recover_with_unopenable_turn_lock_still_resolves_unsent_rows(tmp_path):
+    led = Ledger(tmp_path / 'l.db')
+    for rid, side, state in (('live', 1, 'submitted'), ('unsent', 0, 'submitted')):
+        led.create(GatewayRequest('jose', 'q', request_id=rid))
+        led.advance(rid, 'routed', side_effects=side)
+        led.advance(rid, state)
+    unopenable = str(tmp_path / 'missing-dir' / 'turn.lock')
+    assert Ledger(tmp_path / 'l.db').recover(stale_after_s=0, turn_lock=unopenable) == [('unsent', 'failed')]
+    assert led.get('live')['state'] == 'submitted'

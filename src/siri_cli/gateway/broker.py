@@ -256,12 +256,13 @@ class Broker:
                 self.ledger.advance(rid, state, error=type(exc).__name__)
                 self._record(route.engine, False, type(exc).__name__)
                 return {'request_id': rid, 'state': state, 'error': type(exc).__name__}
-        with self.metrics.span(rid, 'verify'):
-            failures = verify(response, request_id=rid, submitted_at=submitted_at, now=self.clock())
-        state = 'failed' if failures else 'answered'
-        self.ledger.advance(rid, state, completion=response.completion, digest=response.digest(),
-                            response=response.to_json(), failures=json.dumps(failures),
-                            error=failures[0] if failures else None)
+            # Still under the turn lock, so recovery can't read the row as orphaned before it is final.
+            with self.metrics.span(rid, 'verify'):
+                failures = verify(response, request_id=rid, submitted_at=submitted_at, now=self.clock())
+            state = 'failed' if failures else 'answered'
+            self.ledger.advance(rid, state, completion=response.completion, digest=response.digest(),
+                                response=response.to_json(), failures=json.dumps(failures),
+                                error=failures[0] if failures else None)
         self._record(route.engine, not failures, failures[0] if failures else None)
         self._shadow(route, ticket, response)
         return {'request_id': rid, 'state': state, 'engine': route.engine, 'route_reason': route.reason,
