@@ -158,7 +158,8 @@ def test_siri_failure_after_submit_is_uncertain(tmp_path):
     for code in ('deadline', 'wrong_turn', 'capture_failed'):
         broker, _ = make(tmp_path / code, {'siri': Engine('siri', exc=RelayFailure(code))})
         assert broker.handle(GatewayRequest('jose', 'weather today'))['state'] == 'uncertain'
-    broker, _ = make(tmp_path / 'off', {'siri': Engine('siri', exc=RelayFailure('live_siri_disabled'))})
+    from siri_cli.gateway.engines.base import NotSubmitted
+    broker, _ = make(tmp_path / 'off', {'siri': Engine('siri', exc=NotSubmitted('siri_not_running'))})
     assert broker.handle(GatewayRequest('jose', 'weather today'))['state'] == 'failed'
 
 

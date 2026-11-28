@@ -109,3 +109,62 @@ def test_siri_engine_lifts_preview(ticket):
     eng = SiriEngine(lambda tk: Preview(tk, text='It is 5pm', scoped=True, fresh_turn=True, identity_verified=True))
     r = eng.run(Route('siri', 'time', 'rule'), t)
     assert r.text == 'It is 5pm' and r.completion == 'unverified' and r.provenance.identity_verified
+
+
+def test_siri_engine_marks_failures_before_submit(ticket):
+    from siri_cli.gateway.engines.base import NotSubmitted
+    from siri_cli.gateway.engines.siri import SiriEngine
+
+    class Port:
+        def __init__(self, fail_at):
+            self.fail_at = fail_at
+
+        def prepare(self, t):
+            raise RelayFailure('siri_not_running')
+
+        def submit(self, t, before):
+            raise RelayFailure('write_failed')
+
+    class Provider:
+        def __init__(self, port, submit_first):
+            self.port, self.submit_first = port, submit_first
+
+        def __call__(self, t):
+            if self.submit_first:
+                self.port.submit(t, None)
+            self.port.prepare(t)
+    port = Port(None)
+    with pytest.raises(NotSubmitted, match='siri_not_running'):
+        SiriEngine(Provider(port, False)).run(None, ticket)
+    assert 'submit' not in vars(port)
+    with pytest.raises(RelayFailure) as info:
+        SiriEngine(Provider(port, True)).run(None, ticket)
+    assert not isinstance(info.value, NotSubmitted) and 'submit' not in vars(port)
+
+
+def test_shortcut_pre_launch_failures_are_not_submitted(tmp_path, ticket):
+    from siri_cli.gateway.engines.base import NotSubmitted, run_process
+    from siri_cli.gateway.router import Route
+    eng = ShortcutsEngine(live_enabled=True, allowed={'A'})
+    with pytest.raises(NotSubmitted):
+        eng.run(Route('shortcuts', 'q', 'explicit', shortcut='B'), ticket)
+    with pytest.raises(NotSubmitted, match='engine_unavailable'):
+        run_process(['/nonexistent/shortcuts'], timeout=1)
+
+
+def test_fm_sdk_answers_structured_prompts(ticket):
+    seen = []
+
+    class Session:
+        def __init__(self, instructions):
+            pass
+
+        async def respond(self, prompt):
+            seen.append(prompt)
+            return '{"engine": "foundation_models"}'
+
+    class SDK:
+        LanguageModelSession = Session
+    eng = FoundationModelsEngine(enabled=True, sdk=SDK, runner=lambda *a, **k: pytest.fail('CLI used'))
+    assert eng.respond_json('pick', {'type': 'object'}) == {'engine': 'foundation_models'}
+    assert 'JSON Schema' in seen[0]

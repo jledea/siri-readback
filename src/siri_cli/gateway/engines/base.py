@@ -6,7 +6,11 @@ import time
 from ...relay import RelayFailure
 
 
-class EngineDisabled(RelayFailure):
+class NotSubmitted(RelayFailure):
+    """The engine failed before the request reached it; nothing can have run."""
+
+
+class EngineDisabled(NotSubmitted):
     pass
 
 
@@ -25,4 +29,4 @@ def run_process(cmd, *, timeout, input_text=None):
     except subprocess.TimeoutExpired as exc:
         raise RelayFailure('submission_uncertain') from exc
     except OSError as exc:
-        raise RelayFailure('engine_unavailable') from exc
+        raise NotSubmitted('engine_unavailable') from exc

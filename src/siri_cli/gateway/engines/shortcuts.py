@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from ..protocol import GatewayResponse, Part, Provenance, file_part
-from .base import EngineDisabled, remaining, run_process
+from .base import EngineDisabled, NotSubmitted, remaining, run_process
 from ...relay import RelayFailure
 
 IMAGE_MAGIC = {b'\x89PNG\r\n\x1a\n': ('image', 'image/png'), b'\xff\xd8\xff': ('image', 'image/jpeg'),
@@ -40,7 +40,7 @@ class ShortcutsEngine:
             raise EngineDisabled('live_shortcuts_disabled')
         name = route.shortcut
         if not name or name not in self.allowed:
-            raise RelayFailure('shortcut_not_allowed')
+            raise NotSubmitted('shortcut_not_allowed')
         started = self.clock()
         work = Path(ticket.directory)
         work.mkdir(parents=True, exist_ok=True)
@@ -48,7 +48,10 @@ class ShortcutsEngine:
         inp.write_text(route.query, encoding='utf-8')
         if out.exists():
             out.unlink()
-        timeout = remaining(ticket)
+        try:
+            timeout = remaining(ticket)
+        except RelayFailure as exc:
+            raise NotSubmitted(*exc.args) from exc
         proc = self.runner(['shortcuts', 'run', name, '--input-path', str(inp), '--output-path', str(out)],
                            timeout=timeout)
         if proc.returncode != 0:

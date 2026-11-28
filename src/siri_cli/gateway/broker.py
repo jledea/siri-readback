@@ -18,15 +18,13 @@ import uuid
 from pathlib import Path
 
 from ..relay import Incoming, RelayFailure, Ticket
+from .engines.base import NotSubmitted
 from .metrics import Metrics
 from .verify import verify
 
 REQUEST_ID = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
 # Shared with relay.py: one live Siri/Shortcuts turn per Mac session, across processes.
 TURN_LOCK = '/tmp/siri-cli-current-turn.lock'
-# Failures that prove the engine never received the request.
-PRE_SUBMIT = frozenset({'live_siri_disabled', 'live_shortcuts_disabled', 'shortcut_not_allowed', 'engine_unavailable',
-                        'foundation_models_disabled', 'engine_busy'})
 TERMINAL = ('answered', 'failed', 'uncertain', 'delivered', 'denied')
 ORDER = ('received', 'routed', 'submitted', 'answered', 'failed', 'uncertain', 'denied', 'delivered')
 SCHEMA = '''
@@ -225,7 +223,7 @@ class Broker:
             except RelayFailure as exc:
                 code = exc.args[0] if exc.args else 'failed'
                 # Siri and Shortcuts may have acted even when they report deadline or a bad turn.
-                state = 'uncertain' if route.side_effects and code not in PRE_SUBMIT else 'failed'
+                state = 'uncertain' if route.side_effects and not isinstance(exc, NotSubmitted) else 'failed'
                 self.ledger.advance(rid, state, error=str(code))
                 self._record(route.engine, False, code)
                 return {'request_id': rid, 'state': state, 'error': str(code)}
