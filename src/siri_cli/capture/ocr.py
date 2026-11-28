@@ -13,8 +13,6 @@ from __future__ import annotations
 import dataclasses
 from typing import List, Optional
 
-import Quartz
-
 _TEXT_ROLES = None  # placeholder for symmetry; OCR has no roles
 
 
@@ -31,6 +29,8 @@ def capture_region(
     x: int, y: int, width: int, height: int
 ) -> Optional[object]:
     """Capture a screen region as a CGImage. Returns None on failure."""
+    import Quartz
+
     try:
         rect = Quartz.CGRectMake(x, y, width, height)
         img = Quartz.CGWindowListCreateImage(
@@ -81,5 +81,7 @@ def extract_text_from_region(x: int, y: int, width: int, height: int) -> Optiona
 
 def screen_size() -> tuple[int, int]:
     """Return (width, height) of the main display in points."""
+    import Quartz
+
     frame = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
     return int(frame.size.width), int(frame.size.height)

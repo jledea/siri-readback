@@ -2,9 +2,11 @@ import dataclasses
 import hashlib
 import json
 import struct
+import sys
 import threading
 import time
 import zlib
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as N
 from unittest.mock import patch
@@ -105,7 +107,8 @@ def test_photo_snapshot_pins_view_and_button_in_addition_to_response():
     assert len(first[2])==7
     response.children[1].children[0].ref=object()
     after=current.snapshot_target(b,1,'new query',region_selector=select_single_photo)
-    with patch('CoreFoundation.CFEqual',lambda a,b:a is b):assert not current.same_identity(first[2],after[2])
+    with patch.dict(sys.modules,CoreFoundation=N(CFEqual=lambda a,b:a is b)):
+        assert not current.same_identity(first[2],after[2])
 
 
 def test_observed_trailing_paragraph_accepts_single_region_and_preserves_all_answer_text():
@@ -152,7 +155,8 @@ def test_native_photo_port_capture_reuses_guards_and_returns_fresh_payload(tmp_p
         assert kwargs['region_selector'] is select_single_photo
         assert kwargs['deadline']==ticket.deadline
         calls.append(1);path.write_bytes(synthetic_png())
-    with patch.object(ax,'snapshot_tree',return_value=response),patch.object(current,'capture_current',capture):
+    with patch.object(ax,'snapshot_tree',return_value=response),patch.object(current,'capture_current',capture), \
+         patch('siri_cli.capture.deadline.bounded_ax_reads',return_value=nullcontext()):
         result=port.capture(ticket,None)
     assert result.ticket is ticket and result.image.parent==tmp_path and len(calls)==1
     assert result.text=='A fresh answer.\nA fresh answer.'
