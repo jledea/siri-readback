@@ -166,3 +166,8 @@ def test_build_reprobes_on_os_change_and_uses_sdk_without_cli(tmp_path):
     assert len(probes) == 1
     b, reg = build(cfg, probes=probe, current_os=lambda: '27.1', which=lambda n: '/usr/bin/fm')
     assert len(probes) == 2 and reg.data['os'] == '27.1' and b.engines['foundation_models'].sdk is None
+    # A cached "unavailable" result is re-probed when the engine is enabled here.
+    results = iter([{'foundation_models': {'state': 'unavailable'}}, {'foundation_models': {'state': 'unproven'}}])
+    _, reg = build(dict(cfg, state_dir=str(tmp_path / 'b')), probes=lambda: next(results), current_os=lambda: '27.1',
+                   which=lambda n: '/usr/bin/fm')
+    assert reg.usable('foundation_models')

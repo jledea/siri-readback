@@ -78,6 +78,9 @@ def build(cfg, *, siri_provider=None, fm_sdk=None, probes=probe_all, current_os=
         enabled.add('shortcuts')
     if 'siri' in engines:
         enabled.add('siri')
+    # A cached "unavailable" may predate an install (e.g. the SDK loaded above); re-probe once.
+    if any(not registry.usable(e) for e in enabled):
+        registry.refresh(probes(), os_name)
     router = Router(registry, classifier=classifier, intent_shortcuts=cfg.get('intent_shortcuts'), enabled=enabled)
     principals = [Principal.from_config(pid, data) for pid, data in cfg.get('principals', {}).items()]
     shadow = engines.get(cfg['shadow']) if cfg.get('shadow') == 'foundation_models' else None
