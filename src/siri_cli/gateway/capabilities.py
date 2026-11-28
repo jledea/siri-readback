@@ -6,6 +6,8 @@ succeeded on the installed OS build is ``unproven``, never ``available``.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import shutil
 import subprocess
@@ -74,8 +76,12 @@ class CapabilityRegistry:
         self.path = Path(path)
         self.clock = clock
         self.data = {'os': None, 'engines': {}, 'operations': {}}
+        self.reload()
+
+    def reload(self):
         if self.path.exists():
             self.data = json.loads(self.path.read_text())
+        return self.data
 
     def save(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -83,24 +89,34 @@ class CapabilityRegistry:
         tmp.write_text(json.dumps(self.data, indent=2, sort_keys=True))
         tmp.replace(self.path)
 
+    @contextlib.contextmanager
+    def _update(self):
+        # Other processes (serve, console, ask) share this file: lock, re-read, then write.
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path.with_suffix('.lock'), 'a+') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.reload()
+            yield self.data
+            self.save()
+
     def refresh(self, probes, os_name):
         """Record probe results; an OS change resets proven operations."""
-        if self.data.get('os') != os_name:
-            self.data['operations'] = {}
-        self.data['os'] = os_name
-        for engine, result in probes.items():
-            self.data['engines'][engine] = dict(result, probed_at=self.clock())
-        self.save()
+        with self._update() as data:
+            if data.get('os') != os_name:
+                data['operations'] = {}
+            data['os'] = os_name
+            for engine, result in probes.items():
+                data['engines'][engine] = dict(result, probed_at=self.clock())
         return self.data
 
     def record(self, engine, operation, ok, error=None):
         key = f'{engine}:{operation}'
-        op = self.data['operations'].setdefault(key, {'ok': 0, 'failed': 0, 'last_error': None})
-        op['ok' if ok else 'failed'] += 1
-        if not ok:
-            op['last_error'] = error
-        op['last_at'] = self.clock()
-        self.save()
+        with self._update() as data:
+            op = data['operations'].setdefault(key, {'ok': 0, 'failed': 0, 'last_error': None})
+            op['ok' if ok else 'failed'] += 1
+            if not ok:
+                op['last_error'] = error
+            op['last_at'] = self.clock()
 
     def engine_state(self, engine):
         return self.data['engines'].get(engine, {}).get('state', 'unavailable')

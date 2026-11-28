@@ -47,3 +47,15 @@ def test_registry_proves_operations_and_resets_on_os_change(tmp_path):
 def test_probe_all_uses_overrides():
     got = probe_all(shortcuts=lambda: {'state': 'a'}, foundation_models=lambda: {'state': 'b'}, siri=lambda: {'state': 'c'})
     assert {k: v['state'] for k, v in got.items()} == {'shortcuts': 'a', 'foundation_models': 'b', 'siri': 'c'}
+
+
+def test_refresh_keeps_proof_recorded_by_another_process(tmp_path):
+    path = tmp_path / 'caps.json'
+    stale = CapabilityRegistry(path)
+    stale.refresh({'foundation_models': {'state': 'unproven'}}, '27.0')
+    server = CapabilityRegistry(path)
+    server.record('foundation_models', 'respond', True)
+    stale.refresh({'siri': {'state': 'unproven'}}, '27.0')
+    assert CapabilityRegistry(path).state('foundation_models') == 'available'
+    stale.record('siri', 'ask', False, 'x')
+    assert CapabilityRegistry(path).data['operations']['foundation_models:respond']['ok'] == 1
