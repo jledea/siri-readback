@@ -30,7 +30,10 @@ class FoundationModelsEngine:
         self.clock = clock
 
     def respond_text(self, prompt, *, timeout, schema=None):
-        if self.sdk is not None and schema is None:
+        if self.sdk is not None:
+            if schema is not None:
+                prompt = f'{prompt}\n\nReply with only JSON matching this JSON Schema:\n{json.dumps(schema)}'
+
             async def go():
                 session = self.sdk.LanguageModelSession(instructions=self.instructions)
                 return await asyncio.wait_for(session.respond(prompt), timeout)
