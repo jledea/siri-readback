@@ -1,8 +1,11 @@
 """Build a Broker from a JSON config. Live engines are off unless approved."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
+import sys
 from pathlib import Path
 
 from .broker import Broker, Ledger, Principal
@@ -48,10 +51,16 @@ def _load_sdk():
     return apple_fm_sdk if ok else None
 
 
+def capabilities_path(state, env=os.environ, python=sys.executable):
+    """One capability record per PATH and interpreter: probes and launches depend on both."""
+    key = hashlib.sha256(f"{env.get('PATH', '')}\0{python}".encode()).hexdigest()[:16]
+    return Path(state) / 'capabilities' / f'{key}.json'
+
+
 def build(cfg, *, siri_provider=None, fm_sdk=None, probes=probe_all, current_os=os_build, which=shutil.which,
-          sdk_loader=_load_sdk):
+          sdk_loader=_load_sdk, env=os.environ):
     state = Path(cfg['state_dir'])
-    registry = CapabilityRegistry(state / 'capabilities.json')
+    registry = CapabilityRegistry(capabilities_path(state, env))
     # Probes are read-only; re-run them on first use and after an OS update.
     os_name = current_os()
     if not registry.data.get('engines') or registry.data.get('os') != os_name:

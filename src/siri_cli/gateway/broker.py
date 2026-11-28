@@ -74,6 +74,7 @@ class Ledger:
         self.clock = clock
         self.lock = threading.Lock()
         self.recovery_lock = self.path.with_name(self.path.name + '.recovery.lock')
+        self.recovery_gate = self.path.with_name(self.path.name + '.recovery.gate')
         self.db = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
         self.db.execute('pragma journal_mode=wal')
         self.db.executescript(SCHEMA)
@@ -135,26 +136,46 @@ class Ledger:
         """Shared hold on the recovery lock, for a request from create until its row is final.
 
         The kernel drops it if the process dies, so a held lock always means a live request.
+        New requests pass the gate first, so a draining ``recover`` is not starved by overlapping ones.
         """
         with open(self.recovery_lock, 'a+') as fh:
-            fcntl.flock(fh, fcntl.LOCK_SH)
+            with open(self.recovery_gate, 'a+') as gate:
+                fcntl.flock(gate, fcntl.LOCK_SH)
+                fcntl.flock(fh, fcntl.LOCK_SH)
             yield
 
-    def recover(self):
+    def recover(self, wait_s=0.0, *, drain_s=2.0, interval_s=0.5):
         """Resolve rows a crashed process left open. Never re-runs side effects.
 
-        Returns None and touches nothing while any request on this ledger is in
-        flight in any process, however slow; otherwise every open row is orphaned.
+        Retries for up to ``wait_s``. Each attempt closes the gate to new requests for at
+        most ``drain_s`` while in-flight ones finish. Returns None and touches nothing if
+        a request on this ledger is still in flight, however slow; otherwise every open
+        row is orphaned.
         """
+        deadline = time.monotonic() + wait_s
+        while True:
+            out = self._recover_once(min(drain_s, max(0.0, deadline - time.monotonic())))
+            left = deadline - time.monotonic()
+            if out is not None or left <= 0:
+                return out
+            time.sleep(min(interval_s, left))
+
+    def _recover_once(self, drain_s):
         try:
-            fh = open(self.recovery_lock, 'a+')
+            fh, gate = open(self.recovery_lock, 'a+'), open(self.recovery_gate, 'a+')
         except OSError:
             return None
-        with fh:
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return None
+        with fh, gate:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            until = time.monotonic() + drain_s
+            while True:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= until:
+                        return None
+                    time.sleep(0.01)
             out = []
             for row in self.db.execute("select * from transactions where state in ('received','routed','submitted')"
                                        ).fetchall():

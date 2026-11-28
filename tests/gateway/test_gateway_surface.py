@@ -6,7 +6,7 @@ from click.testing import CliRunner
 
 from siri_cli.capture.ax import AXElement, AXNode
 from siri_cli.gateway import agent_api, console, delivery, semantic
-from siri_cli.gateway.broker import Broker, Ledger, Principal
+from siri_cli.gateway.broker import Broker, GatewayRequest, Ledger, Principal
 from siri_cli.gateway.capabilities import CapabilityRegistry
 from siri_cli.gateway.cli import main
 from siri_cli.gateway.metrics import Metrics
@@ -173,18 +173,49 @@ def test_build_reprobes_on_os_change_and_uses_sdk_without_cli(tmp_path):
     assert reg.usable('foundation_models')
 
 
-def test_serve_logs_when_recovery_is_skipped(tmp_path, monkeypatch):
+def test_serve_logs_skipped_recovery_and_retries_in_background(tmp_path, monkeypatch):
+    import contextlib
     cfg = tmp_path / 'cfg.json'
     cfg.write_text(json.dumps({'state_dir': str(tmp_path / 's'), 'principals': {'owner': {'engines': ['foundation_models']}}}))
     monkeypatch.setattr('siri_cli.gateway.assemble.probe_all', lambda: {'foundation_models': {'state': 'unproven'}})
     monkeypatch.setattr('siri_cli.gateway.assemble.os_build', lambda: '27.0 (X)')
-    served = []
-    monkeypatch.setattr(agent_api, 'serve_jsonl', lambda *a: served.append(a))
+    monkeypatch.setattr('siri_cli.gateway.cli.RETRY_INTERVAL_S', 0.05)
+    led = Ledger(tmp_path / 's' / 'ledger.sqlite3')
+    led.create(GatewayRequest('owner', 'q', request_id='orphan'))
+    live = contextlib.ExitStack()
+    live.enter_context(led.in_flight())
     runner = CliRunner()
-    with Ledger(tmp_path / 's' / 'ledger.sqlite3').in_flight():
-        res = runner.invoke(main, ['--config', str(cfg), 'serve', '--principal', 'owner'])
-        assert res.exit_code == 0 and 'recovery skipped' in res.stderr and served
-        res = runner.invoke(main, ['--config', str(cfg), 'recover'])
-        assert res.exit_code == 75 and 'recovery skipped' in res.stderr
+    res = runner.invoke(main, ['--config', str(cfg), 'recover', '--wait', '0.2'])
+    assert res.exit_code == 75 and 'recovery skipped' in res.stderr
+    seen = []
+
+    def serve_jsonl(broker, *a):
+        assert broker.ledger.get('orphan')['state'] == 'received'
+        live.close()  # the live request finishes; the background retry should now recover
+        deadline = time.monotonic() + 5
+        while broker.ledger.get('orphan')['state'] == 'received' and time.monotonic() < deadline:
+            time.sleep(0.02)
+        seen.append(broker.ledger.get('orphan')['state'])
+    monkeypatch.setattr(agent_api, 'serve_jsonl', serve_jsonl)
+    res = runner.invoke(main, ['--config', str(cfg), 'serve', '--principal', 'owner'])
+    assert res.exit_code == 0 and 'recovery skipped' in res.stderr and seen == ['failed']
+    monkeypatch.setattr(agent_api, 'serve_jsonl', lambda *a: None)
     res = runner.invoke(main, ['--config', str(cfg), 'serve', '--principal', 'owner'])
     assert res.exit_code == 0 and 'recovery skipped' not in res.stderr
+
+
+def test_capability_record_is_per_path(tmp_path):
+    from siri_cli.gateway.assemble import build, capabilities_path, load_config
+    cfg = load_config(None)
+    cfg.update(state_dir=str(tmp_path), engines={'siri': False, 'shortcuts': False, 'foundation_models': True})
+    probe = lambda: {'foundation_models': {'state': 'unproven'}}
+    kw = dict(probes=probe, current_os=lambda: '27.0', which=lambda n: '/usr/bin/fm')
+    _, server = build(cfg, env={'PATH': '/opt/fm/bin:/usr/bin'}, **kw)
+    _, shell = build(cfg, env={'PATH': '/usr/bin'}, **kw)
+    assert server.path != shell.path and server.path == capabilities_path(tmp_path, {'PATH': '/opt/fm/bin:/usr/bin'})
+    server.record('foundation_models', 'respond', True)
+    # A shell whose PATH lacks fm fails to launch it; the server's proof is untouched.
+    shell.record('foundation_models', 'respond', False, 'engine_unavailable')
+    _, again = build(cfg, env={'PATH': '/opt/fm/bin:/usr/bin'}, **kw)
+    assert again.state('foundation_models') == 'available'
+    assert again.data['operations']['foundation_models:respond']['last_ok'] is True

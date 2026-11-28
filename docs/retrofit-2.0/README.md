@@ -26,7 +26,7 @@ iMessage / Shortcuts / CLI / agents (JSON-lines, MCP)
 | Module | What it does |
 | --- | --- |
 | `protocol.py` | Typed parts (text, image, link, weather, document, structured, voice), provenance, completion. Attachments are SHA-256 bound at capture. Siri results stay `unverified`. |
-| `capabilities.py` | Probes `shortcuts`, `fm`/`apple_fm_sdk`, Siri.app. Persists per-OS-build proof; an engine is only `available` after a real success on this build. |
+| `capabilities.py` | Probes `shortcuts`, `fm`/`apple_fm_sdk`, Siri.app. Persists per-OS-build proof in one record per PATH and Python interpreter (`capabilities/<hash>.json`); an engine is only `available` after a real success on this build. |
 | `router.py` | Replaces agent (Codex) classification in routine runs. Rules alone are a complete router; a classifier may only pick among rule candidates. |
 | `engines/` | `ShortcutsEngine` (allow-listed, file I/O, no UI), `FoundationModelsEngine` (no side effects), `SiriEngine` (wraps the strict provider unchanged). |
 | `broker.py` | Identity and permissions per principal, one-at-a-time live turns, forward-only ledger, crash recovery, shadow execution on a side-effect-free engine. |
@@ -42,7 +42,7 @@ iMessage / Shortcuts / CLI / agents (JSON-lines, MCP)
 - Every live engine is off by default. Siri and Shortcuts need both the engine
   flag and `live_test_approved: true`; the Foundation Models engine needs its flag.
 - One provider call per request. A side-effecting engine that times out or
-  crashes after submit is `uncertain` and is never re-run, including by `recover`. Every request holds `<ledger>.recovery.lock` shared until its row is final; `recover` takes it exclusive and non-blocking and does nothing while any request is in flight, so a slow request is never read as crashed (`serve` logs the skip, `recover` exits 75).
+  crashes after submit is `uncertain` and is never re-run, including by `recover`. Every request holds `<ledger>.recovery.lock` shared until its row is final; `recover` takes it exclusive and non-blocking and does nothing while any request is in flight, so a slow request is never read as crashed. New requests pass `<ledger>.recovery.gate`, which `recover` closes for at most 2 s per attempt so overlapping requests can't starve it; `recover --wait` retries (exit 75 if still busy) and `serve` logs the skip and retries in the background.
 - Shortcuts run only if both the gateway and the principal allow-list name them.
 - Shadow runs only on the Foundation Models engine, are recorded, never delivered.
 - Unknown principals are denied; denied requests never reach an engine.

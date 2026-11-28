@@ -257,3 +257,70 @@ def test_recover_after_engine_before_ledger_write_keeps_answer(tmp_path, monkeyp
     out = broker.handle(GatewayRequest('jose', 'weather today'))
     assert seen == [None] and out['state'] == 'answered'
 
+
+
+@pytest.mark.parametrize('case', ['answered', 'uncertain', 'denied', 'verify_failed'])
+def test_final_state_is_saved_before_shared_lock_release(tmp_path, case):
+    import contextlib
+    engines = {'siri': Engine('siri', **SIRI_OK)}
+    if case == 'uncertain':
+        engines['siri'] = Engine('siri', exc=RelayFailure('deadline'), **SIRI_OK)
+    if case == 'verify_failed':
+        engines['siri'] = Engine('siri', completion='partial', **SIRI_OK)
+    broker, _ = make(tmp_path, engines)
+    led, real, at_release = broker.ledger, broker.ledger.in_flight, []
+
+    @contextlib.contextmanager
+    def in_flight():
+        with real():
+            yield
+            at_release.extend(r['state'] for r in led.recent())
+    led.in_flight = in_flight
+    out = broker.handle(GatewayRequest('stranger' if case == 'denied' else 'jose', 'weather today'))
+    expected = {'answered': 'answered', 'uncertain': 'uncertain', 'denied': 'denied', 'verify_failed': 'failed'}[case]
+    assert out['state'] == expected and at_release == [expected]
+
+
+def test_recover_retries_until_in_flight_request_finishes(tmp_path):
+    import threading
+    led = Ledger(tmp_path / 'l.db')
+    led.create(GatewayRequest('jose', 'q', request_id='orphan'))
+    held, release = threading.Event(), threading.Event()
+
+    def live():
+        with Ledger(tmp_path / 'l.db').in_flight():
+            held.set()
+            release.wait(5)
+    t = threading.Thread(target=live)
+    t.start()
+    held.wait(5)
+    assert led.recover() is None
+    threading.Timer(0.3, release.set).start()
+    assert led.recover(5, drain_s=0.05, interval_s=0.05) == [('orphan', 'failed')]
+    t.join(5)
+
+
+def test_recover_is_not_starved_by_overlapping_requests(tmp_path):
+    import threading
+    led = Ledger(tmp_path / 'l.db')
+    led.create(GatewayRequest('jose', 'q', request_id='orphan'))
+    stop, started = threading.Event(), threading.Barrier(3)
+
+    def traffic(offset):
+        other = Ledger(tmp_path / 'l.db')
+        started.wait(5)
+        time.sleep(offset)
+        while not stop.is_set():
+            with other.in_flight():
+                time.sleep(0.05)
+    workers = [threading.Thread(target=traffic, args=(o,)) for o in (0, 0.025)]
+    for w in workers:
+        w.start()
+    started.wait(5)
+    try:
+        time.sleep(0.1)  # requests now overlap: some request is always in flight
+        assert led.recover(5, drain_s=1) == [('orphan', 'failed')]
+    finally:
+        stop.set()
+        for w in workers:
+            w.join(5)
