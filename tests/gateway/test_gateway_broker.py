@@ -338,3 +338,13 @@ def test_recover_wait_limit_covers_a_gate_held_by_another_recovery(tmp_path):
         assert time.monotonic() - start < 1
     assert led.get('orphan')['state'] == 'received'
     assert led.recover() == [('orphan', 'failed')]
+
+
+def test_in_flight_releases_the_gate_once_the_recovery_lock_is_held(tmp_path):
+    import fcntl
+    led = Ledger(tmp_path / 'l.db')
+    with led.in_flight():
+        with open(led.recovery_gate, 'a+') as gate:
+            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with open(led.recovery_lock, 'a+') as fh, pytest.raises(BlockingIOError):
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
